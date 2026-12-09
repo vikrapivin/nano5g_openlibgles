@@ -1,0 +1,61 @@
+VGP Lite vertex programs of the OpenGL ES library
+=================================================
+
+The .s files here are the built-in vertex programs of the library (src/): the
+fixed-function stage programs of the OpenGL ES 1.1 pipeline and one example program. They are
+assembled during the build by the host tool vgpasm (tools/vgpasm.c, a thin main around the
+library's own assembler src/vgp_asm.c; the Makefile runs it) into $(BUILD)/gles-vgp.h: one
+static array gv_<name> per file and
+the macros GV_<NAME>_STAGE, _FIRST, _COUNT and _CBASE. Edit the sources.
+
+Source syntax (the same text GL_PROGRAM_FORMAT_ASCII_ARB takes; gles_vgpasm.h):
+  one instruction per line, ';' or '#' starts a comment; comment-only lines are the
+  program's description in the generated header
+  dp4 r3.x, v0, c0        destination o0..o15 / r0..r15 with a write mask (.xz)
+  mul o1, -r2.zyxw, c4.y  sources v0..v15, r0..r15, c0..c127, c[a0+N]; '-' negates;
+                          swizzle of one or four lanes; one constant register per instruction
+  arl a0, r12             address register load (a0 is written only by arl)
+Operations: mov add mad mul rcp rsq dp3 dp4 min max slt sge exp log lit dst frc arl ex2 lg2.
+Directives:
+  .stage N   the stage (0..15, default 2) the instructions belong to; a file is one stage
+  .first N   slot of the first instruction in the core's program memory (the tool's own
+             directive; user programs of the ASCII path are placed at slot 128 by the library)
+  .cbase N   constant base of the stage (0..112, a multiple of 16)
+  .loop N    loop count of the stage (1..16)
+
+Encoding (two 32-bit words per instruction):
+  w0  [4:0] operation (01 mov, 02 add, 03 mad, 04 mul, 05 rcp, 06 rsq, 07 dp3, 08 dp4, 09 min,
+      0a max, 0b slt, 0c sge, 0d exp, 0e log, 0f lit, 10 dst, 11 frc, 12 arl, 13 ex2, 14 lg2)
+      [7:5] negate of source 0..2, [15:8] [23:16] [31:24] swizzles of source 0..2 (2 bits per
+      lane, x = 0 in the low bits, identity 0xe4)
+  w1  [3:0] [7:4] [11:8] register numbers of source 0..2 (low 4 bits), [14:12] constant index
+      / 16, [15] relative constant (c[a0+N]), [17:16] [19:18] [21:20] bank of source 0..2
+      (0 v, 1 c, 2 r), [25:22] write mask, [29:26] destination register, [30] destination bank
+      (0 o, 1 r)
+Rules the programs keep: one constant per instruction; scalar operations read lane w of the
+swizzled source; a relative constant read comes 3 or more instructions after its arl; r14 reads
+zero; r14/r15 are not written; at most 128 instructions per user program.
+
+Programs (stage = pipeline stage, slots in program memory):
+  clear      1  glClear: a full-target quad in the colour c127
+  xform      2  position to clip space, near/far distances, current colour
+  xformc     2  as xform with the colour array
+  eyepos     3  eye-space position
+  normal     6  eye-space normal, material, first light
+  normalc    6  as normal with GL_COLOR_MATERIAL and a colour array
+  normalize  7  unit normal
+  dirlight   8  one directional light per loop pass
+  poslight   9  one positional or spot light per loop pass
+  litout    10  lit colour out
+  tex0      12  unit 0 texture coordinates, identity matrix
+  tex0m     12  unit 0 through the texture matrix
+  tex1      13  unit 1, identity matrix
+  tex1m     13  unit 1 through its texture matrix
+  foglin    14  GL_LINEAR fog
+  fogexp    14  GL_EXP fog
+  fogexp2   14  GL_EXP2 fog
+  waves     4   example user program: a grid displaced by two travelling waves
+
+Command line (also buildable with a plain cc: cc -I include tools/vgpasm.c src/vgp_asm.c
+-o vgpasm):
+  vgpasm [-p prefix] [-c out.c] [-h out.h] [-s out.h] [-b out.bin] [-v] prog.s ...
