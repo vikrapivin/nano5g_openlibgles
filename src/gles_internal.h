@@ -32,6 +32,7 @@
 #include "GLES/glext.h"
 #include "GLES2/gl2.h"
 #include "gles.h"
+#include "vgp-set.h"          /* the program set of the build's list: handles, constant entries */
 
 #define GLES_MAX_LIGHTS    8
 #define GLES_STACK_MV      16
@@ -57,35 +58,18 @@
 #define D_STAGES    0x0200u   /* stage selection */
 #define D_ALL       0x03ffu
 
-/* constant map of the programs in vgp/<name>.s */
-#define GC_MVP      0
-#define GC_MV       4
-#define GC_NORMAL   8
-#define GC_COLOR    11
-#define GC_NEAR     12
-#define GC_FAR      13
-#define GC_MAT_AMB  14
-#define GC_MAT_DIF  15
-#define GC_MAT_EMI  16
-#define GC_SCENE    17
-#define GC_MISC     18
-#define GC_EYEZ     19
-#define GC_TEXM0    21
-#define GC_TEXM1    24
-#define GC_FOG      27
-#define GC_LBASE    29
-#define GC_LIGHT0   32
+/* the light records of the LIGHTS constant block (vgp/programs.h): entries per light, read
+ * through a0 by dirlight.s and poslight.s */
 #define GC_LSTRIDE  7
-#define GC_CLEAR    127
 
-/* a vertex program: the fixed-function stage programs and the GL_ARB_vertex_program
- * objects are the same kind of thing, uploaded through gles_vp_bind() */
+/* a user program (GL_ARB_vertex_program object or linked GLSL program); the fixed-function
+ * programs are the base program set of the core (vgp-set.h) */
 struct gles_prog {
     const uint32_t *ins;        /* 2 words per instruction */
     uint16_t count;             /* instructions */
-    uint16_t first;             /* slot of the first instruction */
+    bool alongside;             /* placed beside the base set (GLES_VP_ALONGSIDE when loaded) */
     uint32_t stage_mask;
-    uint32_t range[16];         /* absolute range words (loop field filled at draw time) */
+    uint32_t range[16];         /* range words, slots from 0 (moved to VGP_SLOTS beside the base set) */
     uint32_t id;                /* identity for residency (0 = none) */
 };
 
@@ -219,8 +203,9 @@ struct gles_ctx {
     uint32_t cdirty[4];         /* 128 bits */
     uint32_t range_sent[16];
     bool range_known[16];
-    uint32_t slot_owner[16];    /* per stage: id of the program whose words are in its slots */
-    uint32_t user_owner;        /* id of the user program in slots 128.. */
+    uint32_t user_owner;        /* id of the user program in instruction memory (0 = none) */
+    bool user_set;              /* that program is loaded as a set of its own (slots 0..) */
+    bool vp_alongside;          /* gles_vp_placement(): new user programs go beside the base set */
     struct gles_gpu_state hw;      /* the words last built */
     bool first_draw;            /* no state packet yet in this frame */
     bool consts_user;           /* the constant shadow holds a user program's parameters */
@@ -272,8 +257,9 @@ struct gles_tex *gles_tex_get(GLuint name);
 extern uint32_t gles_session;     /* incremented by gles_init: library-wide tables reset */
 
 /* gles_vp.c */
-bool gles_vp_load(struct gles_arb_prog *a, const uint32_t *bin, int bytes, uint32_t id);
-int gles_vp_use(const struct gles_prog *p, unsigned stage, unsigned loops, bool user);
+GLenum gles_vp_load(struct gles_arb_prog *a, const uint32_t *bin, int bytes, uint32_t id);
+int gles_vp_ff(unsigned handle, unsigned loops);
+int gles_vp_user(const struct gles_prog *p);
 int gles_vp_flush(void);
 struct gles_prog *gles_user_program(void);
 void gles_vp_reset(void);

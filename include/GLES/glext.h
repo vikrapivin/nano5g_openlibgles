@@ -59,7 +59,7 @@
 
 #define GLES_VP_MAGIC   0x5056354eu
 #define GLES_VP_HEADER  20                /* words before the instructions */
-#define GLES_VP_SLOTS   128               /* slots 128..255 hold the bound user program */
+#define GLES_VP_SLOTS   256               /* the most instructions of a user program (gles_vp_placement) */
 #define GLES_VP_ENV     96
 #define GLES_VP_LOCAL   31
 

@@ -5,7 +5,6 @@
 ; 1/(2pi), pi, 1/362880). Sine by range reduction (frc) to [-pi, pi) and its odd series to x^9;
 ; c4.w = 1/(4 amplitude) maps the height to 0..1 for the colour.
 .stage 4
-.first 0
 .cbase 0
 mul r1, v0.x, c4.x
 mad r1.x, v0.z, c4.y, r1.x

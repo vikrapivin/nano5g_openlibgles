@@ -51,10 +51,11 @@ else
 GL_OBJ  := $(LIB_OBJ) $(DRV_OBJ)
 endif
 
-VGP_SRC := $(addprefix vgp/,clear.s xform.s xformc.s eyepos.s normal.s normalc.s normalize.s \
-           dirlight.s poslight.s litout.s tex0.s tex0m.s tex1.s tex1m.s foglin.s fogexp.s \
-           fogexp2.s waves.s)
-VGP_HDR := $(BUILD)/gles-vgp.h
+# the program list: every vertex program of the driver and the GL layer, packed into one program set
+# (vgp/programs.h; a build may name another list with the same programs)
+VGP_LIST ?= vgp/programs.h
+VGP_SRC := $(wildcard $(dir $(VGP_LIST))*.s)
+VGP_HDR := $(BUILD)/vgp-set.h
 
 # the library calls nothing outside itself: no libc, only <stdint.h>, <stdbool.h>, <stddef.h>
 LIB_CFLAGS := $(CFLAGS) -std=gnu99 -Wall -Wextra -ffunction-sections -fdata-sections \
@@ -74,8 +75,9 @@ $(BUILD)/glslc: tools/glslc.c src/gles_glsl.c src/gles_shbin.c src/gles_util.c s
 	@mkdir -p $(@D)
 	$(HOSTCC) -O1 -Wall -DGLSL_HOST -Iinclude -Isrc tools/glslc.c src/gles_glsl.c src/gles_shbin.c src/gles_util.c -o $@
 
-$(VGP_HDR): $(VGP_SRC) $(BUILD)/vgpasm
-	$(BUILD)/vgpasm -p gv_ -s $@ $(VGP_SRC)
+$(VGP_HDR): $(VGP_LIST) $(VGP_SRC) $(BUILD)/vgpasm
+	@mkdir -p $(@D)
+	$(BUILD)/vgpasm -l $(VGP_LIST) -o $@
 
 $(BUILD)/obj/%.o: src/%.c $(VGP_HDR) $(wildcard src/*.h) $(wildcard include/*.h include/*/*.h)
 	@mkdir -p $(@D)
@@ -87,11 +89,11 @@ $(BUILD)/libgles.a: $(GL_OBJ)
 
 # The driver (driver/) alone. gles_port.h lists what the host provides.
 DRV_CFLAGS := $(CFLAGS) -std=gnu99 -Wall -Wextra -ffunction-sections -fdata-sections \
-              -fno-tree-loop-distribute-patterns -Iinclude -Idriver
+              -fno-tree-loop-distribute-patterns -Iinclude -Idriver -I$(BUILD)
 
 driver: $(BUILD)/libmbx.a
 
-$(BUILD)/obj/drv_%.o: driver/%.c $(wildcard driver/*.h include/*.h)
+$(BUILD)/obj/drv_%.o: driver/%.c $(VGP_HDR) $(wildcard driver/*.h include/*.h)
 	@mkdir -p $(@D)
 	$(CC) $(DRV_CFLAGS) -c $< -o $@
 
@@ -129,9 +131,11 @@ check-shaders: $(CHK_SHADERS:%=$(BUILD)/chk/%.h)
 	    src/gles_glsl.c -o $(BUILD)/chk/shader_binary_glsl
 	$(BUILD)/chk/shader_binary_glsl
 
-# every built-in program assembles, and reassembling its disassembly gives the same words
+# every program of the list assembles and fits, reassembling each disassembly gives the same words;
+# the example user program as well
 check: $(BUILD)/vgpasm $(BUILD)/glslc check-driver check-shaders
-	$(BUILD)/vgpasm -v -p gv_ -s $(BUILD)/check-vgp.h $(VGP_SRC)
+	$(BUILD)/vgpasm -v -l $(VGP_LIST)
+	$(BUILD)/vgpasm -v vgp/waves.s
 	for f in examples/*.vert; do $(BUILD)/glslc $$f > $(BUILD)/check-$$(basename $$f .vert).json || exit 1; done
 	@echo check OK
 

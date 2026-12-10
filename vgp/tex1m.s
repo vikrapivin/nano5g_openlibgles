@@ -1,7 +1,4 @@
 ; Texture coordinates of unit 1 through its texture matrix.
-.stage 13
-.first 70
-.cbase 0
-mul r13, v4.x, c24
-mad r13, v4.y, c25, r13
-add o4, r13, c26
+mul r13, v4.x, c[TEXM1]
+mad r13, v4.y, c[TEXM1+1], r13
+add o4, r13, c[TEXM1+2]

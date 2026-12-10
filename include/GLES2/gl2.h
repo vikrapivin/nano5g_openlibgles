@@ -144,7 +144,8 @@
  *                       register, a matN N, an array its elements' registers; literal values
  *                       share registers lane by lane
  *   temporaries         14 vec4 registers (r0..r13), packed lane by lane
- *   instructions        128 per program (slots 128..255), after unrolling and inlining
+ *   instructions        128 per program, after unrolling and inlining (placement: gles.h,
+ *                       gles_vp_placement)
  * glGetProgramiv(GL_PROGRAM_INSTRUCTIONS_ARB / GL_PROGRAM_PARAMETERS_ARB) report the
  * instruction and constant-register counts of a linked program. Only active uniforms and
  * attributes (those the compiled code reads) get locations; glGetUniformLocation returns -1

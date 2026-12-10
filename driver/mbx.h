@@ -36,6 +36,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include "vgp_set.h"
 
 #define MBX_E_NODEV   (-1)  /* no core, bad identity, or the driver has given up */
 #define MBX_E_MEM     (-2)  /* arena too small or too many words in a frame */
@@ -174,9 +175,25 @@ int mbx_draw_strip(const struct mbx_vertex *v, int nverts, int program, const st
  * primitives need a state packet between them; when none was sent since the previous primitive
  * and caps->batch3d is 0, mbx_prim() first repeats state word 0. */
 
-/* instruction packet: count two-word instructions into slots first..first+count-1 */
+/* Vertex programs. Instruction memory holds a program set (include/vgp_set.h): the base set is
+ * the set of the build's program list (vgp-set.h, vgp_set) unless mbx_vp_load_set() names
+ * another. The driver loads the base set into slots 0.. in the first frame that needs it and
+ * again after a core reset or a user program's set; its own draws use its kernels in the
+ * built-in set (they return MBX_E_STATE while another base set is loaded). */
+
+/* the base set from the next frame on; NULL: the built-in set. Valid after mbx_init(). */
+int mbx_vp_load_set(const struct vgp_set *set);
+/* run program handle of the base set: its stage's range word with passes (1..16) */
+int mbx_vp_use(unsigned handle, unsigned passes);
+/* a user program as a set of its own: count instructions into slots 0.., and all 16 range
+ * words (the stages of stage_mask from ranges, lowest stage first; the others empty). The base
+ * set is loaded again by the next mbx_vp_ranges() / mbx_vp_use() / driver draw. */
+int mbx_vp_load_user(const uint32_t *ins, unsigned count, uint32_t stage_mask, const uint32_t *ranges);
+/* instruction packet: count two-word instructions into slots first..first+count-1 (a user
+ * program beside the base set: first >= the base set's slots) */
 int mbx_vp_program(unsigned first, const uint32_t *ins, unsigned count);
-/* range-word packet: one range word per set bit of stage_mask, lowest stage first */
+/* range-word packet: one range word per set bit of stage_mask, lowest stage first; the base set
+ * is loaded first when the slots hold something else */
 int mbx_vp_ranges(uint32_t stage_mask, const uint32_t *ranges);
 /* constant packet: count vec4 (4 words each) into c[first]..c[first+count-1] */
 int mbx_vp_consts(unsigned first, const uint32_t *vec4, unsigned count);
@@ -201,7 +218,8 @@ void mbx_set_depth_clear(uint32_t bits);
  * o2.w (1 = none, 0 = this colour) */
 void mbx_set_fog_colour(uint32_t rgba);
 /* changes whenever program memory, range words or constants may no longer hold what the caller
- * uploaded (core reset, or the draw_tris/draw_strip/fill_rect/clear programs) */
+ * uploaded (core reset, a new base set, a user program's set, or the draw_tris/draw_strip/
+ * fill_rect/clear programs) */
 uint32_t mbx_vp_epoch(void);
 
 /* ---- the same calls as a table, in the order of the original interface ---- */
@@ -234,6 +252,9 @@ struct mbx_api {
     uint32_t (*vp_epoch)(void);
     const uint32_t *(*frame)(int fb);
     void (*set_fog_colour)(uint32_t rgba);
+    int (*vp_load_set)(const struct vgp_set *set);
+    int (*vp_use)(unsigned handle, unsigned passes);
+    int (*vp_load_user)(const uint32_t *ins, unsigned count, uint32_t stage_mask, const uint32_t *ranges);
 };
 extern const struct mbx_api mbx_api;
 

@@ -36,7 +36,7 @@
  * go through a temporary), scalar operations read lane w of the swizzled source, a relative
  * constant read comes 3 or more instructions after its arl (op00 no-ops are inserted when
  * nothing else fits), r14 reads zero, r14/r15 are never written, temporaries r0..r13, at most
- * 128 instructions (slots 128..255) and constants c0..c126. */
+ * 128 instructions and constants c0..c126. */
 #ifdef GLSL_HOST
 #include <stdio.h>
 #include <stdlib.h>

@@ -107,6 +107,18 @@ void gles_get_stats(struct gles_stats *out);
 void gles_get_gpu_stats(struct gles_gpu_stats *out);
 const struct gles_gpu_caps *gles_get_gpu_caps(void);
 
+/* Where user programs (GL_ARB_vertex_program objects, GLSL programs) go in the core's 256
+ * instruction slots; applies to the programs loaded (glProgramStringARB, glLinkProgram) after
+ * the call.
+ *   GLES_VP_OWN_SET (default): a draw with the program loads it as a set of its own from slot 0
+ *     (up to 256 instructions); the next fixed-function draw loads the base set again.
+ *   GLES_VP_ALONGSIDE: the program goes into the slots after the base set, which stays loaded;
+ *     switching costs only range words. A program longer than the free slots is
+ *     GL_OUT_OF_MEMORY when it is loaded. */
+#define GLES_VP_OWN_SET   0
+#define GLES_VP_ALONGSIDE 1
+void gles_vp_placement(int mode);
+
 /* the instruction words of an GL_ARB_vertex_program object as loaded (2 per instruction);
  * returns the instruction count, 0 when the program is not valid */
 int gles_program_words(unsigned program, const uint32_t **words);

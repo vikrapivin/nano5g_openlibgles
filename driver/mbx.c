@@ -33,7 +33,7 @@
 #include "mbx.h"
 #include "mbx_hw.h"
 #include "mbx_regs.h"
-#include "mbx_kernels.h"
+#include "vgp-set.h"          /* the program set of the build's list (tools/vgpasm) */
 
 #define memset __builtin_memset
 #define memcmp __builtin_memcmp
@@ -71,14 +71,17 @@
 #define SEED_WORDS 26
 
 /* the viewport word block is six words; mask bit 7 of the state packet */
-#define OUT_2D     0xb00b0800u
-#define OUT_3D     0xf0020004u
+/* output words: bits 31:28 as device-tested for the 2-D and 3-D draws, the lowest enabled stage in
+ * 19:16 and the stage-enable mask in 15:0 (the kernels' stages come from the program list) */
+#define OUT_2D     (0xb0000000u | VGP_STAGE_D2D << 16 | 1u << VGP_STAGE_D2D)
+#define OUT_3D     (0xf0000000u | VGP_STAGE_D3D << 16 | 1u << VGP_STAGE_D3D)
 #define STATE_W0   0x22200e80u
 #define HDR_PAYLOAD3D 0x20000u
 
-/* PROG_RAW: the low-level interface (vp_program etc.) owns program memory; the legacy draws
- * upload their own programs again */
+/* PROG_RAW: the low-level interface set range words and constants; the driver's draws send theirs
+ * again */
 enum { PROG_NONE, PROG_2D, PROG_3D, PROG_RAW };
+enum { RES_NONE, RES_BASE, RES_USER };
 
 struct plan {
     unsigned tx, ty, mw, mh, mx, my, X, Y;
@@ -107,6 +110,9 @@ static struct {
     uint32_t depth_clear;       /* +0x6dc without the enable bit */
     uint32_t fog_colour;        /* +0x63c source, 0xAARRGGBB; the register gets R and B swapped */
     uint32_t epoch;             /* see mbx_api.vp_epoch */
+    /* instruction memory: the base set (the configuration) and what the slots hold now */
+    const struct vgp_set *vset;
+    int resident;               /* RES_* */
     struct mbx_state raw;     /* last words of each block sent through state() */
     bool raw_state_since_prim;  /* a state packet followed the last primitive */
     /* frame state */
@@ -402,6 +408,7 @@ static bool param_setup(void)
 static bool hw_setup(void)
 {
     g.epoch++;                                  /* the reset loses program memory (book G-76) */
+    g.resident = RES_NONE;
     core_reset();
     WR(MB + MBX_R_EVMASK, MBX_EV_ENABLE);       /* after the interrupt is installed */
     gpu_mmu();
@@ -472,14 +479,28 @@ static void mark_c(uint32_t v)
     g.marks[g.nmarks++] = (g.dl_n << 1) | v;
 }
 
-/* stage descriptor, instructions, constants (device-tested form, vgp-lite-isa.md section 5) */
-static void put_stage(const uint32_t *ins, unsigned stage, unsigned first, unsigned count, unsigned cbase)
+/* the base set into slots 0.. when the slots hold something else (after a reset, a user program's
+ * set, or a new base): one instruction packet in the frame */
+static int base_resident(void)
 {
-    dl_put(0x80000000u | 1u << stage);
-    dl_put(first | (first + count - 1) << 8 | (cbase >> 4) << 20);
-    dl_put(0x90000000u | first << 16 | (first + count - 1));
-    for (unsigned i = 0; i < count * 2; i++)
-        dl_put(ins[i]);
+    unsigned n = g.resident == RES_BASE ? 0 : g.vset->slots;
+    if (!dl_room(1 + 2 * n + 64))               /* and the range and constant words that follow */
+        return MBX_E_MEM;
+    if (!n)
+        return 0;
+    dl_put(0x90000000u | (n - 1));
+    for (unsigned i = 0; i < 2 * n; i++)
+        dl_put(g.vset->words[i]);
+    g.resident = RES_BASE;
+    return 0;
+}
+
+/* one program of the built-in set: its stage's range word */
+static void put_use(unsigned handle)
+{
+    const struct vgp_prog *p = &vgp_progs[handle];
+    dl_put(0x80000000u | 1u << p->stage);
+    dl_put(p->range);
 }
 
 static void put_const(unsigned idx, const uint32_t v[4])
@@ -494,53 +515,51 @@ static void put_const(unsigned idx, const uint32_t v[4])
 #define F_HALF     0x3f000000u
 #define F_SEVEN    0x40e00000u
 
-static void emit_prog2d(void)
+static int emit_prog2d(void)
 {
-    static const uint32_t c4[4] = { F_SEVEN, F_256_255, F_SEVEN, F_SEVEN };
-    /* the 2-D draws enable stage 11 (output word 0xb00b0800); stage 11 is the resident
-     * pass-through piece (device-tested) */
+    static const uint32_t k[4] = { F_SEVEN, F_256_255, F_SEVEN, F_SEVEN };
+    int rc = g.vset == &vgp_set ? base_resident() : MBX_E_STATE;   /* the kernels are in the built-in set */
+    if (rc)
+        return rc;
+    /* the 2-D draws enable one stage (OUT_2D): the pass-through, or the transform when it passed
+     * its self test */
     if (g.caps.xf2d) {
         uint32_t c0[4] = { mbx_f(g.sx, 16), mbx_f(g.sy, 16), F_ONE, F_ONE };
         uint32_t c1[4] = { mbx_f(g.ox, 0), mbx_f(g.oy, 0), 0, 0 };
-        put_stage(mk_sprite2d, MK_SPRITE2D_STAGE, MK_SPRITE2D_FIRST, MK_SPRITE2D_COUNT, MK_SPRITE2D_CBASE);
-        put_const(MK_SPRITE2D_CBASE + 0, c0);
-        put_const(MK_SPRITE2D_CBASE + 1, c1);
+        put_use(VGP_SPRITE2D);
+        put_const(VGP_C_D2D_XF + 0, c0);
+        put_const(VGP_C_D2D_XF + 1, c1);
     } else {
-        put_stage(mk_pass2d, MK_PASS2D_STAGE, MK_PASS2D_FIRST, MK_PASS2D_COUNT, MK_PASS2D_CBASE);
+        put_use(VGP_PASS2D);
     }
-    put_const(MK_PASS2D_CBASE + 4, c4);
+    put_const(VGP_C_D2D_K, k);
     g.cur_prog = PROG_2D;
     g.epoch++;
+    return 0;
 }
 
-static void emit_prog3d(int program)
+static int emit_prog3d(int program)
 {
-    static const uint32_t c4[4] = { 0, 0, F_HALF, F_ONE };
-    static const uint32_t c5[4] = { 0, F_256_255, 0, 0 };
-    const uint32_t *ins = program == MBX_PROG_LIT ? mk_lit3d : mk_flat3d;
-    unsigned count = program == MBX_PROG_LIT ? MK_LIT3D_COUNT : MK_FLAT3D_COUNT;
-    /* all 15 stage descriptors are sent, the other 14 empty (0xffffff00), as in the device-tested
-     * 3-D frames */
-    for (unsigned s = 0; s < 15; s++) {
-        dl_put(0x80000000u | 1u << s);
-        dl_put(s == 2 ? (0u | (count - 1) << 8) : 0xffffff00u);
-    }
-    dl_put(0x90000000u | 0u << 16 | (count - 1));
-    for (unsigned i = 0; i < count * 2; i++)
-        dl_put(ins[i]);
+    static const uint32_t k0[4] = { 0, 0, F_HALF, F_ONE };
+    static const uint32_t k1[4] = { 0, F_256_255, 0, 0 };
+    int rc = g.vset == &vgp_set ? base_resident() : MBX_E_STATE;
+    if (rc)
+        return rc;
+    put_use(program == MBX_PROG_LIT ? VGP_LIT3D : VGP_FLAT3D);
     for (unsigned i = 0; i < 4; i++)
-        put_const(i, &g.consts.mvp[4 * i]);
-    put_const(4, c4);
-    put_const(5, c5);
+        put_const(VGP_C_D3D_MVP + i, &g.consts.mvp[4 * i]);
+    put_const(VGP_C_D3D_K + 0, k0);
+    put_const(VGP_C_D3D_K + 1, k1);
     if (program == MBX_PROG_LIT) {
-        put_const(6, g.consts.light);
-        put_const(7, g.consts.kd);
-        put_const(8, g.consts.ka);
+        put_const(VGP_C_D3D_LIGHT + 0, g.consts.light);
+        put_const(VGP_C_D3D_LIGHT + 1, g.consts.kd);
+        put_const(VGP_C_D3D_LIGHT + 2, g.consts.ka);
     }
     g.cur_prog = PROG_3D;
     g.epoch++;
     g.prog3d = program;
     g.state_sent = false;
+    return 0;
 }
 
 static void emit_state3d(void)
@@ -604,10 +623,13 @@ int mbx_fill_rect(int x, int y, int w, int h, uint32_t argb)
         vx0 = (int)(((int64_t)x * sx) >> 16) + g.ox;  vx1 = (int)(((int64_t)(x + w) * sx) >> 16) + g.ox;
         vy0 = (int)(((int64_t)y * sy) >> 16) + g.oy;  vy1 = (int)(((int64_t)(y + h) * sy) >> 16) + g.oy;
     }
-    if (!dl_room(24 + 40))
+    if (g.cur_prog != PROG_2D) {
+        int rc = emit_prog2d();
+        if (rc)
+            return rc;
+    }
+    if (!dl_room(24))
         return MBX_E_MEM;
-    if (g.cur_prog != PROG_2D)
-        emit_prog2d();
     /* solid fill, device-tested:
      * state 0x63 family (mask 0x73), layout 0x503, header 4, output word 0xb00b0800, four vertices
      * (x0,y0) (x0,y1) (x1,y0) (x1,y1) of {x, y, 0, colour}; window C marker 1 closes the batch */
@@ -661,10 +683,13 @@ static int prep3d(int program, const struct mbx_consts *c, unsigned words)
     }
     if (g.cur_prog == PROG_3D && g.prog3d != program)
         return MBX_E_STATE;                   /* one 3-D program per frame */
-    if (!dl_room(words + 160))
+    if (g.cur_prog != PROG_3D) {
+        int rc = emit_prog3d(program);
+        if (rc)
+            return rc;
+    }
+    if (!dl_room(words + 32))
         return MBX_E_MEM;
-    if (g.cur_prog != PROG_3D)
-        emit_prog3d(program);
     return 0;
 }
 
@@ -1126,6 +1151,7 @@ int mbx_init(void *mem, size_t size, int w, int h)
     uint32_t epoch = g.epoch;
     memset(&g, 0, sizeof(g));
     g.epoch = epoch + 1;
+    g.vset = &vgp_set;
     mbx_hw_event_init();
     if (size < arena_need(w, h) || !mem)
         return MBX_E_MEM;
@@ -1238,12 +1264,15 @@ int mbx_vp_program(unsigned first, const uint32_t *ins, unsigned count)
     int rc = raw_open(1 + 2 * count);
     if (rc)
         return rc;
+    if (first < g.vset->slots && g.resident == RES_BASE)
+        g.resident = RES_NONE;                  /* written over the base set */
     dl_put(0x90000000u | first << 16 | (first + count - 1));
     for (unsigned i = 0; i < 2 * count; i++)
         dl_put(ins[i]);
     return 0;
 }
 
+/* range words point at the base set's slots, so the base set is made resident first */
 int mbx_vp_ranges(uint32_t stage_mask, const uint32_t *ranges)
 {
     stage_mask &= 0xffffu;
@@ -1253,9 +1282,52 @@ int mbx_vp_ranges(uint32_t stage_mask, const uint32_t *ranges)
     int rc = raw_open(1 + n);
     if (rc)
         return rc;
+    rc = base_resident();
+    if (rc)
+        return rc;
     dl_put(0x80000000u | stage_mask);
     for (unsigned i = 0; i < n; i++)
         dl_put(ranges[i]);
+    return 0;
+}
+
+int mbx_vp_load_set(const struct vgp_set *set)
+{
+    if (set && (!set->slots || set->slots > 256))
+        return MBX_E_STATE;
+    g.vset = set ? set : &vgp_set;
+    g.resident = RES_NONE;                      /* loaded by the next frame that draws */
+    g.epoch++;
+    return 0;
+}
+
+int mbx_vp_use(unsigned handle, unsigned passes)
+{
+    if (handle >= g.vset->nprogs || passes < 1 || passes > 16)
+        return MBX_E_STATE;
+    const struct vgp_prog *p = &g.vset->progs[handle];
+    uint32_t r = p->range | (passes - 1) << 16;
+    return mbx_vp_ranges(1u << p->stage, &r);
+}
+
+int mbx_vp_load_user(const uint32_t *ins, unsigned count, uint32_t stage_mask, const uint32_t *ranges)
+{
+    stage_mask &= 0xffffu;
+    unsigned n = (unsigned)__builtin_popcount(stage_mask);
+    if (!count || count > 256 || !n)
+        return MBX_E_STATE;
+    int rc = raw_open(2 + 2 * count + 16);
+    if (rc)
+        return rc;
+    dl_put(0x90000000u | (count - 1));
+    for (unsigned i = 0; i < 2 * count; i++)
+        dl_put(ins[i]);
+    /* all 16 range words: the program's stages, the others empty */
+    dl_put(0x8000ffffu);
+    for (unsigned s = 0, k = 0; s < 16; s++)
+        dl_put(stage_mask & (1u << s) ? ranges[k++] : 0xffffff00u);
+    g.resident = RES_USER;
+    g.epoch++;
     return 0;
 }
 
@@ -1386,5 +1458,5 @@ const struct mbx_api mbx_api = {
     mbx_present, mbx_get_stats, mbx_usec,
     mbx_vp_program, mbx_vp_ranges, mbx_vp_consts, mbx_send_state, mbx_prim,
     mbx_viewport, mbx_clip_word, mbx_get_texmem, mbx_set_depth_clear, mbx_vp_epoch,
-    mbx_frame, mbx_set_fog_colour,
+    mbx_frame, mbx_set_fog_colour, mbx_vp_load_set, mbx_vp_use, mbx_vp_load_user,
 };

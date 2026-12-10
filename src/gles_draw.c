@@ -22,45 +22,15 @@
  * header payload, state words), then the state packet, the primitive header and the vertex
  * words. GL modes map to the headers of book ch. 9.5: TRIANGLES 7, TRIANGLE_STRIP 4,
  * TRIANGLE_FAN 5, LINE_STRIP 6 (LINE_LOOP adds the first vertex again, LINES is one header
- * per segment), POINTS e. glClear draws a target quad through the stage-1 clear program, as
+ * per segment), POINTS e. glClear draws a target quad through the clear program, as
  * clears are drawn as quads (G-77). */
 #include "gles_internal.h"
-#include "gles-vgp.h"
 
 #define C gles_c
 #define F256_255 (256.0f / 255.0f)
 
-/* the fixed-function stage programs */
-enum {
-    P_CLEAR, P_XFORM, P_XFORMC, P_EYEPOS, P_NORMAL, P_NORMALC, P_NORMALIZE, P_DIRLIGHT,
-    P_POSLIGHT, P_LITOUT, P_TEX0, P_TEX0M, P_TEX1, P_TEX1M, P_FOGLIN, P_FOGEXP, P_FOGEXP2, P_COUNT
-};
-
-#define FF(name, NAME) { gv_##name, GV_##NAME##_COUNT, GV_##NAME##_FIRST, 1u << GV_##NAME##_STAGE, \
-                         { 0 }, 0 }
-static struct gles_prog ff[P_COUNT] = {
-    FF(clear, CLEAR), FF(xform, XFORM), FF(xformc, XFORMC), FF(eyepos, EYEPOS), FF(normal, NORMAL),
-    FF(normalc, NORMALC), FF(normalize, NORMALIZE), FF(dirlight, DIRLIGHT), FF(poslight, POSLIGHT),
-    FF(litout, LITOUT), FF(tex0, TEX0), FF(tex0m, TEX0M), FF(tex1, TEX1), FF(tex1m, TEX1M),
-    FF(foglin, FOGLIN), FF(fogexp, FOGEXP), FF(fogexp2, FOGEXP2),
-};
-static const uint8_t ff_stage[P_COUNT] = {
-    GV_CLEAR_STAGE, GV_XFORM_STAGE, GV_XFORMC_STAGE, GV_EYEPOS_STAGE, GV_NORMAL_STAGE, GV_NORMALC_STAGE,
-    GV_NORMALIZE_STAGE, GV_DIRLIGHT_STAGE, GV_POSLIGHT_STAGE, GV_LITOUT_STAGE, GV_TEX0_STAGE,
-    GV_TEX0M_STAGE, GV_TEX1_STAGE, GV_TEX1M_STAGE, GV_FOGLIN_STAGE, GV_FOGEXP_STAGE, GV_FOGEXP2_STAGE,
-};
-static bool ff_ready;
-
-static void ff_init(void)
-{
-    for (int i = 0; i < P_COUNT; i++) {
-        struct gles_prog *p = &ff[i];
-        unsigned s = ff_stage[i];
-        p->range[s] = p->first | (uint32_t)(p->first + p->count - 1) << 8;   /* constant base 0 */
-        p->id = (uint32_t)i + 1;
-    }
-    ff_ready = true;
-}
+/* the fixed-function programs are handles of the base program set (vgp-set.h, vgp/programs.h) */
+_Static_assert(GLES_MAX_LIGHTS * GC_LSTRIDE <= VGP_C_LIGHTS_N, "the LIGHTS block holds every light record");
 
 /* ---- per-draw vertex layout ---- */
 struct layout {
@@ -94,37 +64,37 @@ static void ff_consts(bool color_array, int ndir, int npos, const int *lights, c
         GLfloat mvp[16];
         const GLfloat *mv = C.mv[C.mv_top];
         gles_mat_mul(mvp, C.proj[C.proj_top], mv);
-        const_rows(GC_MVP, mvp, 4);
-        const_rows(GC_MV, mv, 4);
+        const_rows(VGP_C_MVP, mvp, 4);
+        const_rows(VGP_C_MV, mv, 4);
         /* normal matrix: inverse transpose of the upper 3x3; its rows are the columns of the inverse */
         GLfloat a = mv[0], b = mv[4], c = mv[8], dd = mv[1], e = mv[5], f = mv[9], g = mv[2], h = mv[6], i = mv[10];
         GLfloat A = e * i - f * h, B = -(dd * i - f * g), Cc = dd * h - e * g;
         GLfloat det = a * A + b * B + c * Cc;
         GLfloat inv = det != 0 ? 1.0f / det : 0;
         /* inverse = adj / det; row r of (inverse)^T = column r of inverse */
-        gles_set_const(GC_NORMAL + 0, A * inv, -(b * i - c * h) * inv, (b * f - c * e) * inv, 0);
-        gles_set_const(GC_NORMAL + 1, B * inv, (a * i - c * g) * inv, -(a * f - c * dd) * inv, 0);
-        gles_set_const(GC_NORMAL + 2, Cc * inv, -(a * h - b * g) * inv, (a * e - b * dd) * inv, 0);
+        gles_set_const(VGP_C_NORMAL + 0, A * inv, -(b * i - c * h) * inv, (b * f - c * e) * inv, 0);
+        gles_set_const(VGP_C_NORMAL + 1, B * inv, (a * i - c * g) * inv, -(a * f - c * dd) * inv, 0);
+        gles_set_const(VGP_C_NORMAL + 2, Cc * inv, -(a * h - b * g) * inv, (a * e - b * dd) * inv, 0);
     }
     if (d & D_COLOR)
-        gles_set_const(GC_COLOR, gles_clampf(C.color[0], 0, 1) * F256_255, gles_clampf(C.color[1], 0, 1) * F256_255,
+        gles_set_const(VGP_C_COLOR, gles_clampf(C.color[0], 0, 1) * F256_255, gles_clampf(C.color[1], 0, 1) * F256_255,
                        gles_clampf(C.color[2], 0, 1) * F256_255, gles_clampf(C.color[3], 0, 1) * F256_255);
-    gles_set_const(GC_NEAR, 0, 0, 1, 1);
-    gles_set_const(GC_FAR, 0, 0, -1, 1);
-    gles_set_const(GC_MISC, C.mat_shininess, (GLfloat)GC_LSTRIDE, F256_255, 1);
-    gles_set_const(GC_EYEZ, 0, 0, 1, 0);
+    gles_set_const(VGP_C_NEAR, 0, 0, 1, 1);
+    gles_set_const(VGP_C_FAR, 0, 0, -1, 1);
+    gles_set_const(VGP_C_MISC, C.mat_shininess, (GLfloat)GC_LSTRIDE, F256_255, 1);
+    gles_set_const(VGP_C_EYEZ, 0, 0, 1, 0);
     if ((d & (D_LIGHTS | D_COLOR)) && C.lighting) {
         const GLfloat *amb = C.mat_ambient, *dif = C.mat_diffuse;
         if (C.color_material && !color_array)
             amb = dif = C.color;                /* GL_COLOR_MATERIAL tracks the current colour */
-        gles_set_const(GC_MAT_AMB, amb[0], amb[1], amb[2], amb[3]);
-        gles_set_const(GC_MAT_DIF, dif[0], dif[1], dif[2], dif[3]);
-        gles_set_const(GC_MAT_EMI, C.mat_emission[0], C.mat_emission[1], C.mat_emission[2], 0);
-        gles_set_const(GC_SCENE, C.scene_ambient[0], C.scene_ambient[1], C.scene_ambient[2], 0);
-        gles_set_const(GC_LBASE, (GLfloat)GC_LIGHT0, 0, 0, 0);
+        gles_set_const(VGP_C_MAT_AMB, amb[0], amb[1], amb[2], amb[3]);
+        gles_set_const(VGP_C_MAT_DIF, dif[0], dif[1], dif[2], dif[3]);
+        gles_set_const(VGP_C_MAT_EMI, C.mat_emission[0], C.mat_emission[1], C.mat_emission[2], 0);
+        gles_set_const(VGP_C_SCENE, C.scene_ambient[0], C.scene_ambient[1], C.scene_ambient[2], 0);
+        gles_set_const(VGP_C_LBASE, (GLfloat)VGP_C_LIGHTS, 0, 0, 0);
         for (int k = 0; k < ndir + npos; k++) {
             const struct gles_light *l = &C.light[lights[k]];
-            int at = GC_LIGHT0 + GC_LSTRIDE * k;
+            int at = VGP_C_LIGHTS + GC_LSTRIDE * k;
             const GLfloat *ms = C.mat_specular;
             if (k < ndir) {
                 GLfloat L[3] = { l->position[0], l->position[1], l->position[2] };
@@ -156,7 +126,7 @@ static void ff_consts(bool color_array, int ndir, int npos, const int *lights, c
             if (L->hwunit[hu] < 0)
                 continue;
             const GLfloat *m = C.texm[L->hwunit[hu]][C.tex_top[L->hwunit[hu]]];
-            int at = hu ? GC_TEXM1 : GC_TEXM0;
+            int at = hu ? VGP_C_TEXM1 : VGP_C_TEXM0;
             gles_set_const(at + 0, m[0], m[1], m[2], m[3]);
             gles_set_const(at + 1, m[4], m[5], m[6], m[7]);
             gles_set_const(at + 2, m[12], m[13], m[14], m[15]);
@@ -164,7 +134,7 @@ static void ff_consts(bool color_array, int ndir, int npos, const int *lights, c
     }
     if (d & D_FOG) {
         GLfloat range = C.fog_end - C.fog_start;
-        gles_set_const(GC_FOG, C.fog_end, range != 0 ? 1.0f / range : 0, C.fog_density * 1.44269504f,
+        gles_set_const(VGP_C_FOG, C.fog_end, range != 0 ? 1.0f / range : 0, C.fog_density * 1.44269504f,
                        C.fog_density * 1.20112240f);
     }
 }
@@ -259,8 +229,6 @@ static void check_epoch(void)
 /* the whole validation; fills L and leaves the core ready for the header */
 static int validate(struct layout *L, bool color_array)
 {
-    if (!ff_ready)
-        ff_init();
     check_epoch();
     gles_memset(L, 0, sizeof(*L));
     L->hwunit[0] = L->hwunit[1] = -1;
@@ -274,12 +242,9 @@ static int validate(struct layout *L, bool color_array)
     if (up) {
         L->user = true;
         C.consts_user = true;
-        for (unsigned s = 0; s < 16; s++)
-            if (up->stage_mask & (1u << s)) {
-                rc = gles_vp_use(up, s, ((up->range[s] >> 16) & 15) + 1, true);
-                if (rc < 0)
-                    return rc;
-            }
+        rc = gles_vp_user(up);
+        if (rc < 0)
+            return rc;
         stages = up->stage_mask;
     } else {
         if (C.consts_user) {
@@ -299,26 +264,26 @@ static int validate(struct layout *L, bool color_array)
         bool fog = C.frag.fog;
         int sel[16], nsel = 0;
         unsigned loops[16];
-        sel[nsel] = color_array ? P_XFORMC : P_XFORM; loops[nsel++] = 1;
-        if ((C.lighting && npos) || fog) { sel[nsel] = P_EYEPOS; loops[nsel++] = 1; }
+        sel[nsel] = color_array ? VGP_XFORMC : VGP_XFORM; loops[nsel++] = 1;
+        if ((C.lighting && npos) || fog) { sel[nsel] = VGP_EYEPOS; loops[nsel++] = 1; }
         if (C.lighting) {
-            sel[nsel] = C.color_material && color_array ? P_NORMALC : P_NORMAL; loops[nsel++] = 1;
-            if (C.normalize || C.rescale) { sel[nsel] = P_NORMALIZE; loops[nsel++] = 1; }
-            if (ndir) { sel[nsel] = P_DIRLIGHT; loops[nsel++] = (unsigned)ndir; }
-            if (npos) { sel[nsel] = P_POSLIGHT; loops[nsel++] = (unsigned)npos; }
-            sel[nsel] = P_LITOUT; loops[nsel++] = 1;
+            sel[nsel] = C.color_material && color_array ? VGP_NORMALC : VGP_NORMAL; loops[nsel++] = 1;
+            if (C.normalize || C.rescale) { sel[nsel] = VGP_NORMALIZE; loops[nsel++] = 1; }
+            if (ndir) { sel[nsel] = VGP_DIRLIGHT; loops[nsel++] = (unsigned)ndir; }
+            if (npos) { sel[nsel] = VGP_POSLIGHT; loops[nsel++] = (unsigned)npos; }
+            sel[nsel] = VGP_LITOUT; loops[nsel++] = 1;
         }
-        if (L->hwunit[0] >= 0) { sel[nsel] = texmat_identity(L->hwunit[0]) ? P_TEX0 : P_TEX0M; loops[nsel++] = 1; }
-        if (L->hwunit[1] >= 0) { sel[nsel] = texmat_identity(L->hwunit[1]) ? P_TEX1 : P_TEX1M; loops[nsel++] = 1; }
+        if (L->hwunit[0] >= 0) { sel[nsel] = texmat_identity(L->hwunit[0]) ? VGP_TEX0 : VGP_TEX0M; loops[nsel++] = 1; }
+        if (L->hwunit[1] >= 0) { sel[nsel] = texmat_identity(L->hwunit[1]) ? VGP_TEX1 : VGP_TEX1M; loops[nsel++] = 1; }
         if (fog) {
-            sel[nsel] = C.fog_mode == GL_LINEAR ? P_FOGLIN : C.fog_mode == GL_EXP2 ? P_FOGEXP2 : P_FOGEXP;
+            sel[nsel] = C.fog_mode == GL_LINEAR ? VGP_FOGLIN : C.fog_mode == GL_EXP2 ? VGP_FOGEXP2 : VGP_FOGEXP;
             loops[nsel++] = 1;
         }
         for (int i = 0; i < nsel; i++) {
-            rc = gles_vp_use(&ff[sel[i]], ff_stage[sel[i]], loops[i], false);
+            rc = gles_vp_ff((unsigned)sel[i], loops[i]);
             if (rc < 0)
                 return rc;
-            stages |= 1u << ff_stage[sel[i]];
+            stages |= 1u << vgp_progs[sel[i]].stage;
         }
         ff_consts(color_array, ndir, npos, lights, L);
     }
@@ -732,12 +697,10 @@ void glClear(GLbitfield mask)
         return;
     if (!color && C.first_draw)
         return;                                     /* each frame starts from the depth clear value */
-    if (!ff_ready)
-        ff_init();
     check_epoch();
-    if (gles_vp_use(&ff[P_CLEAR], GV_CLEAR_STAGE, 1, false) < 0 || gles_vp_flush() < 0)
+    if (gles_vp_ff(VGP_CLEAR, 1) < 0 || gles_vp_flush() < 0)
         goto fail;
-    gles_set_const(GC_CLEAR, C.clear_color[0] * F256_255, C.clear_color[1] * F256_255,
+    gles_set_const(VGP_C_CLEAR, C.clear_color[0] * F256_255, C.clear_color[1] * F256_255,
                    C.clear_color[2] * F256_255, C.clear_color[3] * F256_255);
     if (flush_consts() < 0)
         goto fail;
@@ -761,7 +724,8 @@ void glClear(GLbitfield mask)
     }
     GLfloat x0 = (px0 - xo) / xs, x1 = (px1 - xo) / xs, y0 = (py0 - yo) / ys, y1 = (py1 - yo) / ys;
     GLfloat z = zs != 0 ? (C.clear_depth - zo) / zs : 0;
-    uint32_t *o = C.gpu->prim(GLES_GPU_HDR_STRIP, 0x20000u, 0xf0010002u, 0, 12);
+    uint32_t *o = C.gpu->prim(GLES_GPU_HDR_STRIP, 0x20000u,
+                                0xf0000000u | VGP_STAGE_CLEAR << 16 | 1u << VGP_STAGE_CLEAR, 0, 12);
     if (!o)
         goto fail;
     GLfloat q[4][2] = { { x0, y0 }, { x0, y1 }, { x1, y0 }, { x1, y1 } };

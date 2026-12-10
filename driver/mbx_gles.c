@@ -81,6 +81,7 @@ static const struct gles_gpu_ops ops = {
     .vp_epoch = mbx_vp_epoch,
     .frame = mbx_frame,
     .set_fog_colour = mbx_set_fog_colour,
+    .vp_load_user = mbx_vp_load_user,
 };
 
 const struct gles_gpu_ops *mbx_gles_ops(void)

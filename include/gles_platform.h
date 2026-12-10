@@ -114,7 +114,9 @@ struct gles_gpu_ops {
 
     /* instruction packet: count two-word instructions into slots first..first+count-1 */
     int (*vp_program)(unsigned first, const uint32_t *ins, unsigned count);
-    /* range-word packet: one range word per set bit of stage_mask, lowest stage first */
+    /* range-word packet: one range word per set bit of stage_mask, lowest stage first. The
+     * library's fixed-function programs are the base program set of the core (the build's
+     * program list): the core makes it resident before these range words take effect */
     int (*vp_ranges)(uint32_t stage_mask, const uint32_t *ranges);
     /* constant packet: count vec4 (4 words each) into c[first]..c[first+count-1] */
     int (*vp_consts)(unsigned first, const uint32_t *vec4, unsigned count);
@@ -132,7 +134,7 @@ struct gles_gpu_ops {
     /* depth clear value (float bits), from the next frame on */
     void (*set_depth_clear)(uint32_t bits);
     /* changes whenever program memory, range words or constants may no longer hold what the
-     * library uploaded (core reset) */
+     * library uploaded (core reset, another program set) */
     uint32_t (*vp_epoch)(void);
     /* the frame buffer fb as the core wrote it: width x height words A:B:G:R (A in bits 31:24,
      * R in 7:0), valid after wait() until the next frame that renders into fb */
@@ -140,6 +142,11 @@ struct gles_gpu_ops {
     /* optional (NULL: the core keeps its fog colour): GL_FOG_COLOR for the next frame,
      * 0xAARRGGBB */
     void (*set_fog_colour)(uint32_t rgba);
+    /* optional (NULL: user programs only beside the base set, GLES_VP_ALONGSIDE): a user
+     * program as a set of its own, count instructions into slots 0.. and all 16 range words (the
+     * stages of stage_mask from ranges, lowest stage first; the others empty); the base set is
+     * made resident again by the next vp_ranges() */
+    int (*vp_load_user)(const uint32_t *ins, unsigned count, uint32_t stage_mask, const uint32_t *ranges);
 };
 
 struct gles_platform {

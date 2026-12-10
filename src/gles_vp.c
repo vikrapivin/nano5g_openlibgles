@@ -17,9 +17,14 @@
  * with this program; if not, write to the Free Software Foundation, Inc.,
  * 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
  */
-/* Vertex programs: upload by stage (book ch. 10.5: only the stages whose program or range
- * word changed are sent) and GL_ARB_vertex_program. The fixed-function stage programs and
- * the user programs go through the same gles_vp_use() / gles_vp_flush() path.
+/* Vertex programs: range words by stage (book ch. 10.5: only the stages whose range word
+ * changed are sent), user programs and GL_ARB_vertex_program.
+ *
+ * The fixed-function programs are the base program set of the core (the build's program list,
+ * vgp-set.h); a draw selects them by handle (gles_vp_ff) and the core keeps the set resident.
+ * A user program is either a set of its own (GLES_VP_OWN_SET, the default: loaded from slot 0
+ * with all 16 range words, the base set comes back with the next fixed-function draw) or placed
+ * beside the base set (GLES_VP_ALONGSIDE: slots VGP_SLOTS.., checked when it is loaded).
  *
  * GL_PROGRAM_FORMAT_ASCII_ARB takes VGP assembly in the syntax of the library's assembler
  * (gles_vgpasm.h, host tool tools/vgpasm.c: "dp4 r3.x, v0, c0", "mul o1, -r2.zyxw, c4.y", "dp3 r6.x, r1, c[a0+0x1c]")
@@ -38,31 +43,78 @@ static uint32_t prog_version[GLES_MAX_PROGRAMS];
 
 void gles_vp_reset(void)
 {
-    gles_memset(C.slot_owner, 0, sizeof(C.slot_owner));
     gles_memset(C.range_known, 0, sizeof(C.range_known));
     C.user_owner = 0;
+    C.user_set = false;
     gles_mark_all_consts();
 }
 
-/* the stage's instructions resident (upload when another program holds its slots) and its
- * range word with the loop count; range words are collected and sent by gles_vp_flush() */
+void gles_vp_placement(int mode)
+{
+    C.vp_alongside = mode == GLES_VP_ALONGSIDE;
+}
+
+/* range words are collected and sent by gles_vp_flush() */
 static uint32_t pend_mask, pend_range[16];
 
-int gles_vp_use(const struct gles_prog *p, unsigned stage, unsigned loops, bool user)
+static void stage_range(unsigned stage, uint32_t r)
 {
-    uint32_t *owner = user ? &C.user_owner : &C.slot_owner[stage];
-    if (*owner != p->id) {
-        int rc = C.gpu->vp_program(p->first, p->ins, p->count);
-        if (rc < 0)
-            return rc;
-        C.st.prog_slots += p->count;
-        *owner = p->id;
-    }
-    uint32_t r = (p->range[stage] & ~0xf0000u) | (uint32_t)((loops ? loops : 1) - 1) << 16;
     if (!C.range_known[stage] || C.range_sent[stage] != r) {
         pend_mask |= 1u << stage;
         pend_range[stage] = r;
     }
+}
+
+/* a program of the base set: its stage's range word with the loop count */
+int gles_vp_ff(unsigned handle, unsigned loops)
+{
+    if (C.user_set) {                           /* the base set comes back: forget the user set */
+        gles_memset(C.range_known, 0, sizeof(C.range_known));
+        C.user_owner = 0;
+        C.user_set = false;
+    }
+    const struct vgp_prog *p = &vgp_progs[handle];
+    stage_range(p->stage, (p->range & ~0xf0000u) | (uint32_t)((loops ? loops : 1) - 1) << 16);
+    return 0;
+}
+
+/* a user program: resident (loaded when another program holds its slots) and its range words */
+int gles_vp_user(const struct gles_prog *p)
+{
+    if (!p->alongside && C.gpu->vp_load_user) {
+        if (C.user_owner == p->id && C.user_set)
+            return 0;
+        uint32_t r[16];
+        unsigned n = 0;
+        for (unsigned s = 0; s < 16; s++)
+            if (p->stage_mask & (1u << s))
+                r[n++] = p->range[s];
+        int rc = C.gpu->vp_load_user(p->ins, p->count, p->stage_mask, r);
+        if (rc < 0)
+            return rc;
+        C.st.prog_slots += p->count;
+        C.epoch = C.gpu->vp_epoch();            /* this change is the library's own */
+        gles_memset(C.range_known, 0, sizeof(C.range_known));
+        C.user_owner = p->id;
+        C.user_set = true;
+        return 0;
+    }
+    if (VGP_SLOTS + p->count > 256)
+        return GLES_GPU_E_MEM;                  /* an own-set program without vp_load_user */
+    if (C.user_owner != p->id || C.user_set) {
+        int rc = C.gpu->vp_program(VGP_SLOTS, p->ins, p->count);
+        if (rc < 0)
+            return rc;
+        C.st.prog_slots += p->count;
+        C.user_owner = p->id;
+        if (C.user_set) {
+            gles_memset(C.range_known, 0, sizeof(C.range_known));
+            C.user_set = false;
+        }
+    }
+    for (unsigned s = 0; s < 16; s++)
+        if (p->stage_mask & (1u << s))
+            stage_range(s, p->range[s] + (VGP_SLOTS | VGP_SLOTS << 8));
     return 0;
 }
 
@@ -240,38 +292,40 @@ static int assemble(const char *text, int len, uint32_t *words, uint32_t *stage_
     return gles_vgpasm_assemble(text, len, words, GLES_VP_SLOTS, stage_mask, range, NULL);
 }
 
-/* relocate the ranges to slot 128 and check them; the program record becomes valid */
-static bool finish(struct gles_arb_prog *a, int count, uint32_t mask, uint32_t range[16], uint32_t id)
+/* check the ranges (slots from 0) and the size for the placement; the record becomes valid.
+ * Returns 0, GL_INVALID_OPERATION or GL_OUT_OF_MEMORY (longer than the slots beside the base set) */
+static GLenum finish(struct gles_arb_prog *a, int count, uint32_t mask, uint32_t range[16], uint32_t id)
 {
     for (int s = 0; s < 16; s++) {
         if (!(mask & (1u << s)))
             continue;
         uint32_t first = range[s] & 0xff, last = (range[s] >> 8) & 0xff;
         if (first > last || last >= (uint32_t)count)
-            return false;
-        range[s] = (range[s] & 0xffff0000u) | (first + 128) | (last + 128) << 8;
+            return GL_INVALID_OPERATION;
     }
+    if (C.vp_alongside && VGP_SLOTS + count > 256)
+        return GL_OUT_OF_MEMORY;
     a->p.ins = a->words;
     a->p.count = (uint16_t)count;
-    a->p.first = 128;
+    a->p.alongside = C.vp_alongside;
     a->p.stage_mask = mask;
     gles_memcpy(a->p.range, range, sizeof(a->p.range));
     a->p.id = id;
     a->valid = true;
-    return true;
+    return 0;
 }
 
 /* a GL_PROGRAM_FORMAT_VGP_N5G binary (glext.h) into a program record; the OpenGL ES 2.0 layer
  * loads its compiled programs through here as well */
-bool gles_vp_load(struct gles_arb_prog *a, const uint32_t *w, int bytes, uint32_t id)
+GLenum gles_vp_load(struct gles_arb_prog *a, const uint32_t *w, int bytes, uint32_t id)
 {
     a->valid = false;
     if (bytes < 4 * GLES_VP_HEADER || w[0] != GLES_VP_MAGIC || w[1] != 1)
-        return false;
+        return GL_INVALID_OPERATION;
     int count = (int)w[2];
     uint32_t mask = w[3] & 0xffffu, range[16];
     if (count < 1 || count > GLES_VP_SLOTS || bytes < 4 * (GLES_VP_HEADER + 2 * count) || !mask)
-        return false;
+        return GL_INVALID_OPERATION;
     gles_memcpy(range, &w[4], sizeof(range));
     gles_memcpy(a->words, &w[GLES_VP_HEADER], (size_t)count * 8);
     return finish(a, count, mask, range, id);
@@ -283,21 +337,21 @@ void glProgramStringARB(GLenum target, GLenum format, GLsizei len, const GLvoid 
     if (!C.vp_bound || !string || len <= 0) { gles_error(GL_INVALID_OPERATION); return; }
     struct gles_arb_prog *a = &C.prog[C.vp_bound];
     uint32_t id = 0x100u | C.vp_bound | (prog_version[C.vp_bound] + 1) << 12;
-    bool ok;
+    GLenum err;
     a->valid = false;
     if (format == GL_PROGRAM_FORMAT_VGP_N5G) {
-        ok = gles_vp_load(a, string, len, id);
+        err = gles_vp_load(a, string, len, id);
     } else if (format == GL_PROGRAM_FORMAT_ASCII_ARB) {
         uint32_t mask = 0, range[16] = { 0 };
         int count = assemble(string, len, a->words, &mask, range);
-        ok = count > 0 && mask && finish(a, count, mask, range, id);
+        err = count > 0 && mask ? finish(a, count, mask, range, id) : GL_INVALID_OPERATION;
     } else {
         gles_error(GL_INVALID_ENUM);
         return;
     }
-    if (!ok) {
+    if (err) {
         a->valid = false;
-        gles_error(GL_INVALID_OPERATION);
+        gles_error(err);
         return;
     }
     prog_version[C.vp_bound]++;
